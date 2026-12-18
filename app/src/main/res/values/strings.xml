@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Dear Me</string>
+    <string name="widget_description">Today\'s habits — tap to tick them off</string>
+</resources>
