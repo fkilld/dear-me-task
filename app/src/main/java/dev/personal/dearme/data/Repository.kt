@@ -3,6 +3,7 @@ package dev.personal.dearme.data
 import androidx.room.withTransaction
 import dev.personal.dearme.content.HabitIdea
 import dev.personal.dearme.content.Routine
+import dev.personal.dearme.domain.Reorder
 import dev.personal.dearme.domain.Schedule
 import dev.personal.dearme.notify.FocusLogic
 import kotlinx.coroutines.flow.Flow
@@ -64,6 +65,19 @@ class Repository(private val db: AppDatabase, private val effects: RepoEffects =
 
     suspend fun reorder(idsInOrder: List<Long>) {
         db.withTransaction { idsInOrder.forEachIndexed { i, id -> habitDao.setOrder(id, i) } }
+        effects.habitsChanged()
+    }
+
+    /**
+     * Save a drag and drop on the Today screen: [shownInOrder] are the habits shown that day in their new order, and
+     * [sections] the time of day each one was dropped under. Habits not shown that day keep their places.
+     */
+    suspend fun applyTodayOrder(shownInOrder: List<Long>, sections: Map<Long, TimeOfDay>) {
+        db.withTransaction {
+            val all = habitDao.getAll()
+            all.forEach { h -> sections[h.id]?.let { tod -> if (tod != h.timeOfDay) habitDao.update(h.copy(timeOfDay = tod)) } }
+            Reorder.merge(all.map { it.id }, shownInOrder).forEachIndexed { i, id -> habitDao.setOrder(id, i) }
+        }
         effects.habitsChanged()
     }
 

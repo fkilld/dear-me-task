@@ -12,6 +12,7 @@ import dev.personal.dearme.data.HabitLog
 import dev.personal.dearme.data.JournalEntry
 import dev.personal.dearme.data.Settings
 import dev.personal.dearme.data.Subtask
+import dev.personal.dearme.data.TimeOfDay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -61,6 +62,7 @@ class AppViewModel(val graph: AppGraph) : ViewModel() {
     fun deleteHabit(h: Habit) = viewModelScope.launch { repo.deleteHabit(h) }
     fun setArchived(h: Habit, archived: Boolean) = viewModelScope.launch { repo.setArchived(h, archived) }
     fun reorder(ids: List<Long>) = viewModelScope.launch { repo.reorder(ids) }
+    fun applyTodayOrder(ids: List<Long>, sections: Map<Long, TimeOfDay>) = viewModelScope.launch { repo.applyTodayOrder(ids, sections) }
     fun addRoutine(r: Routine, ideas: List<HabitIdea>) = viewModelScope.launch { repo.addRoutine(r, ideas) }
     fun addRoutines(rs: List<Routine>) = viewModelScope.launch { rs.forEach { repo.addRoutine(it) } }
 

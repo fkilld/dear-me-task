@@ -8,6 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,11 +62,18 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -73,6 +83,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.widget.Toast
 import dev.personal.dearme.content.Catalog
@@ -80,7 +91,9 @@ import dev.personal.dearme.data.Habit
 import dev.personal.dearme.data.HabitLog
 import dev.personal.dearme.data.Subtask
 import dev.personal.dearme.data.TimeOfDay
+import dev.personal.dearme.domain.Reorder
 import dev.personal.dearme.domain.Schedule
+import dev.personal.dearme.domain.TodayRow
 import dev.personal.dearme.domain.Streaks
 import dev.personal.dearme.ui.AppViewModel
 import dev.personal.dearme.ui.Nav
@@ -97,6 +110,7 @@ import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.time.temporal.TemporalAdjusters
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 @Composable
 fun TodayScreen(vm: AppViewModel, nav: Nav) {
@@ -124,9 +138,46 @@ fun TodayScreen(vm: AppViewModel, nav: Nav) {
     }
     var confirmDelete by remember { mutableStateOf<Habit?>(null) }
 
+    // Drag and drop: long-press a habit and move it; dropping it under another section changes its time of day.
+    val visible = due.filter { !settings.hideCompleted || !Schedule.isCompleted(it, logOf(it)) }
+    val byId = visible.associateBy { it.id }
+    val built = remember(visible.map { it.id to it.timeOfDay }) { Reorder.rowsFor(visible.map { it.id to it.timeOfDay }) }
+    val listState = rememberLazyListState()
+    val drag = remember(listState) { TodayDragState(listState).also { it.rows = built } }
+    var pendingDrop by remember { mutableStateOf<List<TodayRow>?>(null) }
+    LaunchedEffect(built, drag.draggingKey, pendingDrop) {
+        if (drag.draggingKey != null) return@LaunchedEffect
+        val pending = pendingDrop
+        // After a drop, keep showing the new order until the database reports it (or give up after a moment).
+        if (pending != null && pending != built) delay(1500)
+        drag.rows = built
+        pendingDrop = null
+    }
+    val density = LocalDensity.current
+    LaunchedEffect(drag.draggingKey) {
+        if (drag.draggingKey == null) return@LaunchedEffect
+        val edge = with(density) { 72.dp.toPx() }
+        val speed = with(density) { 14.dp.toPx() }
+        while (drag.draggingKey != null) {
+            drag.scrollAndSwap(drag.autoScrollSpeed(edge, speed))
+            withFrameNanos { }
+        }
+    }
+    fun drop(): Boolean {
+        val moved = drag.finish()
+        if (moved) {
+            val (ids, sections) = Reorder.result(drag.rows)
+            pendingDrop = drag.rows
+            vm.applyTodayOrder(ids, sections)
+        }
+        return moved
+    }
+    val dragging = drag.draggingKey != null
+
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
             Modifier.fillMaxSize().testTag("todayList"),
+            state = listState,
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 110.dp),
         ) {
             item {
@@ -156,41 +207,66 @@ fun TodayScreen(vm: AppViewModel, nav: Nav) {
                     }
                 }
             }
-            TimeOfDay.entries.forEach { tod ->
-                val inSection = due.filter { it.timeOfDay == tod }
-                    .filter { !settings.hideCompleted || !Schedule.isCompleted(it, logOf(it)) }
-                if (inSection.isNotEmpty()) {
-                    item(key = "h_$tod") {
-                        val d = inSection.count { Schedule.isCompleted(it, logOf(it)) }
-                        SectionHeader("${tod.emoji}  ${tod.label}") {
-                            Text("$d/${inSection.size} completed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val rows = drag.rows
+            val sectionOf = buildMap {
+                var current: TimeOfDay? = null
+                rows.forEach { r -> if (r is TodayRow.Header) current = r.timeOfDay else current?.let { put((r as TodayRow.Item).habitId, it) } }
+            }
+            items(rows, key = { it.key }) { row ->
+                when (row) {
+                    is TodayRow.Header -> {
+                        val members = rows.filterIsInstance<TodayRow.Item>().filter { sectionOf[it.habitId] == row.timeOfDay }.mapNotNull { byId[it.habitId] }
+                        Box(Modifier.animateItem()) {
+                            if (members.isNotEmpty() || dragging) {
+                                SectionHeader("${row.timeOfDay.emoji}  ${row.timeOfDay.label}") {
+                                    Text(
+                                        if (members.isEmpty()) "Drop here" else "${members.count { Schedule.isCompleted(it, logOf(it)) }}/${members.size} completed",
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
                         }
                     }
-                    items(inSection, key = { it.id }) { h ->
-                        HabitCard(
-                            habit = h, log = logOf(h), subtasks = subtasks[h.id].orEmpty(), date = date,
-                            streak = Streaks.current(h, logs[h.id].orEmpty(), today),
-                            onCheck = {
-                                if (date.isAfter(today)) Toast.makeText(context, "You can't complete future days yet", Toast.LENGTH_SHORT).show()
-                                else if (h.goalCount > 1 && !Schedule.isCompleted(h, logOf(h))) vm.addProgress(h, date, 1)
-                                else vm.toggleDone(h, date)
-                            },
-                            onComplete = { if (!date.isAfter(today)) vm.toggleDone(h, date) },
-                            onPlus = { if (!date.isAfter(today)) vm.addProgress(h, date, 1) },
-                            onMinus = { vm.addProgress(h, date, -1) },
-                            onSubtask = { if (!date.isAfter(today)) vm.toggleSubtask(h, date, it) },
-                            onSkip = { vm.toggleSkip(h, date) },
-                            onEdit = { nav.editor(h.id) },
-                            onStats = { nav.habit(h.id) },
-                            onFocus = { nav.focusFor(h) },
-                            onDelete = { confirmDelete = h },
-                        )
-                        Spacer(Modifier.height(10.dp))
+                    is TodayRow.Item -> {
+                        val h = byId[row.habitId]
+                        val lifted = drag.draggingKey == row.key
+                        DisposableEffect(row.key) { onDispose { if (drag.draggingKey == row.key) drop() } }
+                        Column(
+                            if (lifted) Modifier.zIndex(1f).graphicsLayer { translationY = drag.translationOf(row.key); scaleX = 1.03f; scaleY = 1.03f }
+                            else Modifier.animateItem(),
+                        ) {
+                            if (h != null) {
+                                HabitCard(
+                                    habit = h, log = logOf(h), subtasks = subtasks[h.id].orEmpty(), date = date,
+                                    streak = Streaks.current(h, logs[h.id].orEmpty(), today),
+                                    onCheck = {
+                                        if (date.isAfter(today)) Toast.makeText(context, "You can't complete future days yet", Toast.LENGTH_SHORT).show()
+                                        else if (h.goalCount > 1 && !Schedule.isCompleted(h, logOf(h))) vm.addProgress(h, date, 1)
+                                        else vm.toggleDone(h, date)
+                                    },
+                                    onComplete = { if (!date.isAfter(today)) vm.toggleDone(h, date) },
+                                    onPlus = { if (!date.isAfter(today)) vm.addProgress(h, date, 1) },
+                                    onMinus = { vm.addProgress(h, date, -1) },
+                                    onSubtask = { if (!date.isAfter(today)) vm.toggleSubtask(h, date, it) },
+                                    onSkip = { vm.toggleSkip(h, date) },
+                                    onEdit = { nav.editor(h.id) },
+                                    onStats = { nav.habit(h.id) },
+                                    onFocus = { nav.focusFor(h) },
+                                    onDelete = { confirmDelete = h },
+                                    lifted = lifted,
+                                    onDragStart = { drag.start(row.key) },
+                                    onDragBy = drag::dragBy,
+                                    onDragEnd = ::drop,
+                                )
+                                Spacer(Modifier.height(10.dp))
+                            }
+                        }
                     }
                 }
             }
         }
-        ExtendedFloatingActionButton(
+        // Hidden while dragging so it doesn't cover the card being moved near the bottom.
+        if (!dragging) ExtendedFloatingActionButton(
             onClick = nav::ideas,
             icon = { Icon(Icons.Default.Add, null) },
             text = { Text("Add habit") },
@@ -342,6 +418,12 @@ fun HabitCard(
     habit: Habit, log: HabitLog?, subtasks: List<Subtask>, date: LocalDate, streak: Int,
     onCheck: () -> Unit, onComplete: () -> Unit, onPlus: () -> Unit, onMinus: () -> Unit, onSubtask: (Long) -> Unit,
     onSkip: () -> Unit, onEdit: () -> Unit, onStats: () -> Unit, onFocus: () -> Unit, onDelete: () -> Unit,
+    lifted: Boolean = false,
+    /** When set, long-pressing the card picks it up to drag; releasing without moving opens the menu instead. */
+    onDragStart: (() -> Unit)? = null,
+    onDragBy: (Float) -> Unit = {},
+    /** Called on release; returns whether the card was moved. */
+    onDragEnd: () -> Boolean = { false },
 ) {
     val done = Schedule.isCompleted(habit, log)
     val skipped = log?.skipped == true
@@ -350,14 +432,31 @@ fun HabitCard(
     val fg = if (done) Color.White else MaterialTheme.colorScheme.onSurface
     var expanded by rememberSaveable(habit.id) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
+    val dragStart by rememberUpdatedState(onDragStart)
+    val dragBy by rememberUpdatedState(onDragBy)
+    val dragEnd by rememberUpdatedState(onDragEnd)
+    val gestures = if (onDragStart == null) {
+        Modifier.combinedClickable(onClick = { expanded = !expanded }, onLongClick = { menu = true })
+    } else {
+        // The click handler sits outside the drag detector, so a long press that ends in a drag or the menu is not also a tap.
+        Modifier.clickable { expanded = !expanded }.pointerInput(habit.id) {
+            detectDragGesturesAfterLongPress(
+                onDragStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); dragStart?.invoke() },
+                onDrag = { change, amount -> change.consume(); dragBy(amount.y) },
+                onDragEnd = { if (!dragEnd()) menu = true },
+                onDragCancel = { dragEnd() },
+            )
+        }
+    }
 
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = bg,
         border = if (done) null else BorderStroke(1.5.dp, color.copy(alpha = 0.35f)),
-        shadowElevation = if (done) 3.dp else 0.dp,
+        shadowElevation = if (lifted) 10.dp else if (done) 3.dp else 0.dp,
         modifier = Modifier.fillMaxWidth()
-            .combinedClickable(onClick = { expanded = !expanded }, onLongClick = { menu = true })
+            .then(gestures)
             .testTag("habit_${habit.name}")
             .then(if (skipped) Modifier.background(Color.Transparent) else Modifier),
     ) {
